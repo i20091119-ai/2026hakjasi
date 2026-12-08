@@ -426,6 +426,100 @@ def process_school(page, info, base_dir: Path, dry_run=False):
     return rows
 
 
+
+# ---------------------------------------------------------------- 체크표 G~K열 채우기
+AUTO_MARK = "[자동] "
+GOT = (ST_OK, ST_EXIST)  # 확보로 치는 상태
+
+
+def judge_school(rows):
+    """manifest 행들로 G(2-가), H(4-가), I(형식), J(2026 공시 없음), K(비고)를 정한다."""
+    def files(item, term=None, statuses=GOT):
+        return [r for r in rows if r["항목"] == item and (term is None or r["학기"] == term)
+                and r["상태"] in statuses and r["파일명"]]
+
+    g_files = files("2-가")
+    h1, h2 = files("4-가", "1학기"), files("4-가", "2학기")
+    got_files = g_files + h1 + h2
+    mismatch = [r for r in rows if r["상태"] == ST_YEAR_MISMATCH]
+    fails = [r for r in rows if r["상태"] == ST_FAIL]
+    only2025 = sorted({f'{r["항목"]}{(" " + r["학기"]) if r["학기"] else ""}'
+                       for r in rows if r["상태"] == ST_ONLY_2025})
+    none = sorted({f'{r["항목"]}{(" " + r["학기"]) if r["학기"] else ""}'
+                   for r in rows if r["상태"] == ST_NONE})
+
+    G = "Y" if g_files else ""
+    H = "Y" if (h1 and h2) else ""
+    exts = []
+    for r in got_files + mismatch:
+        e = os.path.splitext(r["파일명"])[1].lstrip(".").lower()
+        if e and e not in exts:
+            exts.append(e)
+    I = "·".join(exts)
+    has_any_2026 = any(r["파일명"] and r["상태"] in (ST_OK, ST_EXIST, ST_YEAR_MISMATCH, ST_NAME_ONLY)
+                       for r in rows)
+    J = "Y" if (not has_any_2026 and not fails) else ""
+
+    notes = [f"2-가 {len(g_files)}개, 4-가 1학기 {len(h1)}개·2학기 {len(h2)}개"]
+    if h1 and not h2:
+        notes.append("평가계획 2학기 없음")
+    if h2 and not h1:
+        notes.append("평가계획 1학기 없음")
+    if only2025:
+        notes.append("2025년만있음: " + ", ".join(only2025))
+    if none and not J:
+        notes.append("공시없음: " + ", ".join(none))
+    zips = [r for r in got_files if r["파일명"].lower().endswith((".zip", ".egg", ".7z", ".alz"))]
+    if zips:
+        notes.append("압축 묶음 " + ", ".join(f'{r["항목"]}{(" " + r["학기"]) if r["학기"] else ""}' for r in zips))
+    if mismatch:
+        notes.append(f"본문연도불일치 {len(mismatch)}개(확인 필요)")
+    if fails:
+        notes.append(f"실패 {len(fails)}개(다시 실행)")
+    return G, H, I, J, AUTO_MARK + "; ".join(notes)
+
+
+def fill_checklist(xlsx: Path, sheet_name: str, manifest_rows, only_shl=None):
+    """수집현황 탭 G~K열을 manifest 기준으로 채운다.
+    - G·H·J: 조건이 맞으면 Y. 직접 넣은 Y는 지우지 않는다.
+    - I: 비어 있을 때만 채운다.
+    - K: 비어 있거나 [자동]으로 시작할 때만 덮어쓴다(직접 쓴 메모 보존).
+    돌려주는 값: 고친 학교 수, 저장 못 하면 -1"""
+    by_shl = {}
+    for r in manifest_rows:
+        by_shl.setdefault(r.get("SHL_IDF_CD", ""), []).append(r)
+    backup = xlsx.with_name(xlsx.stem + "_backup" + xlsx.suffix)
+    if not backup.exists():
+        import shutil
+        shutil.copy2(xlsx, backup)
+    wb = openpyxl.load_workbook(xlsx)
+    ws = wb[sheet_name]
+    changed = 0
+    for r in range(2, ws.max_row + 1):
+        shl = extract_shl(ws.cell(r, 12))
+        if not shl or shl not in by_shl or (only_shl and shl not in only_shl):
+            continue
+        rows = by_shl[shl]
+        if any(x["상태"] == "미리보기" for x in rows):
+            continue
+        G, H, I, J, K = judge_school(rows)
+        for col, val in ((7, G), (8, H), (10, J)):
+            if val:
+                ws.cell(r, col).value = val
+        if I and not ws.cell(r, 9).value:
+            ws.cell(r, 9).value = I
+        k = ws.cell(r, 11).value
+        if not k or str(k).startswith(AUTO_MARK):
+            ws.cell(r, 11).value = K
+        changed += 1
+    try:
+        wb.save(xlsx)
+    except PermissionError:
+        log("   ※ 체크표가 엑셀에서 열려 있어 G~K열을 저장하지 못했습니다. 닫으면 다음 학교에서 다시 저장합니다.")
+        return -1
+    return changed
+
+
 # ---------------------------------------------------------------- main
 def launch(p, headed, channel):
     kw = {"headless": not headed}
@@ -450,6 +544,9 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="받지 않고 목록만 manifest에 기록")
     ap.add_argument("--headed", action="store_true", help="브라우저 창을 띄워서 실행")
     ap.add_argument("--channel", default="chrome", help="chrome(설치된 크롬, 기본) / msedge / chromium")
+    ap.add_argument("--no-fill", action="store_true", help="체크표 G~K열을 채우지 않음")
+    ap.add_argument("--fill-only", action="store_true",
+                    help="수집은 하지 않고 manifest.csv 내용으로 체크표 G~K열만 채움")
     args = ap.parse_args()
 
     xlsx = Path(args.xlsx).resolve()
@@ -463,6 +560,11 @@ def main():
 
     manifest = Manifest(base_dir / "manifest.csv")
     progress = Progress(base_dir / "manifest_progress.json")
+
+    if args.fill_only:
+        n = fill_checklist(xlsx, args.sheet, manifest.rows)
+        log(f"체크표 G~K열: 학교 {n}곳 반영" if n >= 0 else "저장 실패: 체크표를 닫고 다시 실행하세요.")
+        return
 
     todo = [s for s in schools if args.redo or args.dry_run or not progress.is_done(s["shl"])]
     skipped = len(schools) - len(todo)
@@ -500,6 +602,8 @@ def main():
             sts = [r["상태"] for r in rows]
             if not args.dry_run and ST_FAIL not in sts:
                 progress.mark(s["shl"], s["school"])
+            if not args.dry_run and not args.no_fill:
+                fill_checklist(xlsx, args.sheet, manifest.rows)
             summary = {k: sts.count(k) for k in dict.fromkeys(sts)}
             log(f"   → {summary}")
         browser.close()
