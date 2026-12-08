@@ -88,6 +88,15 @@ def safe_name(name, maxlen=150):
     return name
 
 
+MAX_PATH = 240  # 윈도우 경로 한도(260자)보다 여유 있게
+
+
+def fit_name(folder: Path, name: str) -> str:
+    """폴더 경로 + 파일명이 MAX_PATH를 넘지 않게 파일명을 줄인다."""
+    room = max(40, MAX_PATH - len(str(folder.resolve())) - 1)
+    return safe_name(name, maxlen=min(150, room))
+
+
 def unique_path(folder: Path, name: str, taken: set) -> Path:
     p = folder / name
     stem, ext = os.path.splitext(name)
@@ -321,7 +330,7 @@ def download_file(page, idx, folder: Path, taken: set, fallback_name: str):
     fail = d.failure()
     if fail:
         raise RuntimeError(f"다운로드 실패: {fail}")
-    name = safe_name(d.suggested_filename or fallback_name)
+    name = fit_name(folder, d.suggested_filename or fallback_name)
     folder.mkdir(parents=True, exist_ok=True)
     target = unique_path(folder, name, taken)
     d.save_as(str(target))
@@ -401,10 +410,13 @@ def process_school(page, info, base_dir: Path, dry_run=False):
                     note_extra = "파일명에 2학기 표기"
                 elif term == "2학기" and "1학기" in fname:
                     note_extra = "파일명에 1학기 표기"
-                existing = out_dir / safe_name(fname)
+                existing = out_dir / fit_name(out_dir, fname)
                 if existing.exists() and existing.stat().st_size > 0 and str(existing).lower() not in taken:
                     taken.add(str(existing).lower())
-                    add(item_no, term, chasu_txt, existing.name, existing.stat().st_size, ST_EXIST, note_extra)
+                    bad, why = year_check(existing, existing.name)
+                    add(item_no, term, chasu_txt, existing.name, existing.stat().st_size,
+                        ST_YEAR_MISMATCH if bad else ST_EXIST,
+                        "; ".join(x for x in [why, note_extra] if x))
                     continue
                 if dry_run:
                     add(item_no, term, chasu_txt, fname, size_disp, "미리보기", note_extra)
