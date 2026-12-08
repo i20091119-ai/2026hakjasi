@@ -1,0 +1,5 @@
+__pycache__/
+*.xlsx
+manifest.csv
+manifest_progress.json
+*.tmp

@@ -1,0 +1,508 @@
+# -*- coding: utf-8 -*-
+"""
+학교알리미(schoolinfo.go.kr) 2026년 공시 첨부파일 수집 도구 (초등학교용)
+
+받는 것
+  - 2-가 학교교육과정 편성ㆍ운영 및 평가에 관한 사항 : 2026년 공시 첨부 전부
+  - 4-가 교과별(학년별) 교수ㆍ학습 및 평가계획에 관한 사항 :
+        2026년 1차(1학기), 3차(2학기) 첨부
+        (② 학업성적관리 규정 파일은 받지 않고 파일명만 기록)
+
+저장 위치
+  체크표가 있는 폴더\\E열\\F열\\2-가\\
+                              \\4-가_1학기\\
+                              \\4-가_2학기\\
+  기록: 체크표가 있는 폴더\\manifest.csv
+
+사용 예
+  python schoolinfo_collect.py "_수집체크표_전국시험수집.xlsx" --limit 1 --headed
+  python schoolinfo_collect.py "_수집체크표_전국시험수집.xlsx" --limit 2
+  python schoolinfo_collect.py "_수집체크표_전국시험수집.xlsx"
+"""
+
+import argparse
+import csv
+import json
+import os
+import random
+import re
+import sys
+import time
+import zipfile
+import zlib
+from pathlib import Path
+
+try:
+    import openpyxl
+except ImportError:
+    sys.exit("openpyxl이 없습니다:  pip install openpyxl")
+try:
+    from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
+except ImportError:
+    sys.exit("playwright가 없습니다:  pip install playwright  후  python -m playwright install chromium")
+
+YEAR = "2026"
+BASE = "https://www.schoolinfo.go.kr"
+SCHOOL_URL = BASE + "/ei/ss/Pneiss_b01_s0.do?SHL_IDF_CD={}"
+
+# 항목 설정: (항목번호, 저장폴더, 학기, 받을 공시 차수 목록 또는 None=2026년 전부)
+TARGETS = [
+    ("2-가", "2-가", "", None),
+    ("4-가", "4-가_1학기", "1학기", ["1"]),
+    ("4-가", "4-가_2학기", "2학기", ["3"]),
+]
+SKIP_SECTION_KEYWORD = "학업성적"  # 이 구역의 파일은 이름만 기록
+
+FIELDS = ["폴더", "학교명", "SHL_IDF_CD", "항목", "학기", "공시 차수", "파일명", "크기", "상태", "비고"]
+
+# 상태 값
+ST_OK = "완료"
+ST_EXIST = "기존파일"
+ST_NAME_ONLY = "파일명만기록"
+ST_NONE = "공시없음"
+ST_ONLY_2025 = "2025년만있음"
+ST_YEAR_MISMATCH = "본문연도불일치"
+ST_FAIL = "실패"
+
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+SHL_RE = re.compile(r"SHL_IDF_CD=([^\"'&\s)]+)")
+
+
+# ---------------------------------------------------------------- 공통 함수
+def log(*a):
+    print(*a, flush=True)
+
+
+def pause(lo=2.0, hi=3.0):
+    time.sleep(random.uniform(lo, hi))
+
+
+def safe_name(name, maxlen=150):
+    """윈도우에서 쓸 수 없는 문자를 바꾸고 길이를 줄인다."""
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", str(name)).strip().rstrip(". ")
+    if not name:
+        name = "_"
+    if len(name) > maxlen:
+        stem, ext = os.path.splitext(name)
+        name = stem[: maxlen - len(ext)] + ext
+    return name
+
+
+def unique_path(folder: Path, name: str, taken: set) -> Path:
+    p = folder / name
+    stem, ext = os.path.splitext(name)
+    i = 2
+    while str(p).lower() in taken:
+        p = folder / f"{stem}({i}){ext}"
+        i += 1
+    taken.add(str(p).lower())
+    return p
+
+
+def clean_title(title):
+    """a.file_name 의 title 속성에서 '... 한글문서 첨부파일' 꼬리를 뗀다."""
+    t = (title or "").strip()
+    t = re.sub(r"\s+\S*\s*첨부파일$", "", t)
+    return t
+
+
+# ---------------------------------------------------------------- 체크표 읽기
+def extract_shl(cell):
+    texts = []
+    if cell.value is not None:
+        texts.append(str(cell.value))
+    if cell.hyperlink is not None and cell.hyperlink.target:
+        texts.append(cell.hyperlink.target)
+    for t in texts:
+        m = SHL_RE.search(t)
+        if m:
+            return m.group(1)
+        m = UUID_RE.search(t)
+        if m:
+            return m.group(0)
+    return ""
+
+
+def read_checklist(xlsx: Path, sheet_name: str):
+    wb = openpyxl.load_workbook(xlsx, data_only=False)
+    if sheet_name not in wb.sheetnames:
+        sys.exit(f"'{sheet_name}' 탭이 없습니다. 있는 탭: {wb.sheetnames}")
+    ws = wb[sheet_name]
+    rows = []
+    for r in range(1, ws.max_row + 1):
+        e = ws.cell(r, 5).value  # E열 폴더
+        f = ws.cell(r, 6).value  # F열 학교 폴더명
+        shl = extract_shl(ws.cell(r, 12))  # L열 학교알리미 주소
+        if not shl or not f:
+            continue
+        rows.append({
+            "row": r,
+            "folder": str(e or "").strip(),
+            "school": str(f).strip(),
+            "shl": shl.strip(),
+        })
+    return rows
+
+
+# ---------------------------------------------------------------- manifest / 진행기록
+class Manifest:
+    def __init__(self, path: Path):
+        self.path = path
+        self.rows = []
+        if path.exists():
+            with open(path, encoding="utf-8-sig", newline="") as fp:
+                self.rows = list(csv.DictReader(fp))
+
+    def replace_school(self, shl, new_rows):
+        self.rows = [r for r in self.rows if r.get("SHL_IDF_CD") != shl] + new_rows
+        self.save()
+
+    def save(self):
+        tmp = self.path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8-sig", newline="") as fp:
+            w = csv.DictWriter(fp, fieldnames=FIELDS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(self.rows)
+        os.replace(tmp, self.path)
+
+
+class Progress:
+    def __init__(self, path: Path):
+        self.path = path
+        self.done = {}
+        if path.exists():
+            try:
+                self.done = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                self.done = {}
+
+    def is_done(self, shl):
+        return shl in self.done
+
+    def mark(self, shl, school):
+        self.done[shl] = {"학교명": school, "완료시각": time.strftime("%Y-%m-%d %H:%M:%S")}
+        self.path.write_text(json.dumps(self.done, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+# ---------------------------------------------------------------- 본문 연도 확인
+def hwp_text(path: Path, limit=6000):
+    try:
+        import olefile
+    except ImportError:
+        return None
+    try:
+        ole = olefile.OleFileIO(str(path))
+        header = ole.openstream("FileHeader").read()
+        compressed = bool(header[36] & 1)
+        data = ole.openstream("BodyText/Section0").read()
+        ole.close()
+        if compressed:
+            data = zlib.decompress(data, -15)
+        # 레코드에서 문단 글자(태그 67)만 모은다
+        out, i = [], 0
+        while i + 4 <= len(data) and sum(len(x) for x in out) < limit:
+            h = int.from_bytes(data[i:i + 4], "little")
+            tag, size = h & 0x3FF, (h >> 20) & 0xFFF
+            i += 4
+            if size == 0xFFF:
+                size = int.from_bytes(data[i:i + 4], "little")
+                i += 4
+            if tag == 67:
+                out.append(data[i:i + size].decode("utf-16-le", "ignore"))
+            i += size
+        return re.sub(r"[\x00-\x1f]", " ", "".join(out))[:limit]
+    except Exception:
+        return None
+
+
+def hwpx_text(path: Path, limit=6000):
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = sorted(n for n in z.namelist() if re.match(r"Contents/section\d+\.xml", n))
+            if not names:
+                return None
+            xml = z.read(names[0]).decode("utf-8", "ignore")
+        return re.sub(r"<[^>]+>", " ", xml)[:limit]
+    except Exception:
+        return None
+
+
+def year_check(path: Path, filename: str):
+    """2026이 아닌 학년도가 보이면 (불일치 여부, 설명)을 돌려준다."""
+    ext = path.suffix.lower()
+    text = None
+    if ext == ".hwp":
+        text = hwp_text(path)
+    elif ext == ".hwpx":
+        text = hwpx_text(path)
+    if text:
+        years = re.findall(r"(20\d\d)\s*학\s*년\s*도", text)
+        if years and YEAR not in years:
+            return True, f"본문 연도 {sorted(set(years))}"
+        if years:
+            return False, ""
+    fy = re.findall(r"(20\d\d)", filename)
+    if fy and YEAR not in fy:
+        return True, f"파일명 연도 {sorted(set(fy))}"
+    return False, ("" if text else "본문 미확인")
+
+
+# ---------------------------------------------------------------- 브라우저 작업
+def open_school(page, shl):
+    pause()
+    page.goto(SCHOOL_URL.format(shl), wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_selector("#gsYear", timeout=30000)
+    cur = page.eval_on_selector("#gsYear", "e=>e.value")
+    if cur != YEAR:
+        opts = page.eval_on_selector_all("#gsYear option", "els=>els.map(e=>e.value)")
+        if YEAR in opts:
+            pause()
+            page.select_option("#gsYear", YEAR)
+            page.click("#gsYearBtn")
+            page.wait_for_selector("#gsYear", timeout=30000)
+    title = page.title()
+    return title.split(" 학교정보")[0].strip()
+
+
+def open_item(page, item_no):
+    """공시항목 링크를 눌러 #gongsiInfo 에 내용을 띄운다. 링크가 없으면 False."""
+    link = page.locator(f"a[onclick*=\"loadGongSi(\"][onclick*=\"'{item_no}'\"]")
+    if link.count() == 0:
+        return False
+    pause()
+    with page.expect_response(lambda r: "/ei/pp/" in r.url, timeout=60000):
+        link.first.evaluate("e => e.click()")  # 다른 탭에 숨어 있어도 누를 수 있게
+    page.wait_for_selector("#gongsiInfo .tabtt", timeout=30000)
+    page.wait_for_timeout(500)
+    return True
+
+
+def list_options(page):
+    return page.eval_on_selector_all(
+        "#gongsiInfo #select_trans_dt option",
+        "els=>els.map(e=>({v:e.value, t:e.innerText.trim(), s:e.selected}))")
+
+
+def select_option(page, value):
+    cur = page.eval_on_selector("#gongsiInfo #select_trans_dt", "e=>e.value")
+    if cur == value:
+        return
+    pause()
+    page.select_option("#gongsiInfo #select_trans_dt", value)
+    with page.expect_response(lambda r: "/ei/pp/" in r.url, timeout=60000):
+        page.locator("#gongsiInfo a.choicebtn").first.evaluate("e => e.click()")
+    page.wait_for_selector("#gongsiInfo .tabtt", timeout=30000)
+    page.wait_for_timeout(500)
+    cur = page.eval_on_selector("#gongsiInfo #select_trans_dt", "e=>e.value")
+    if cur != value:
+        raise RuntimeError(f"공시년월 {value} 선택 실패(현재 {cur})")
+
+
+def list_files(page):
+    """현재 화면의 첨부 목록: [{idx, title, label, section}]"""
+    return page.evaluate("""() => {
+        const out = [];
+        document.querySelectorAll('#gongsiInfo a.file_name').forEach((a, i) => {
+            const wrap = a.closest('.table_wrap');
+            const sec = wrap ? (wrap.querySelector('.intt')?.innerText || '') : '';
+            out.push({idx: i, title: a.getAttribute('title') || '', label: a.innerText.trim(),
+                      section: sec.trim()});
+        });
+        return out;
+    }""")
+
+
+def download_file(page, idx, folder: Path, taken: set, fallback_name: str):
+    pause()
+    with page.expect_download(timeout=120000) as di:
+        page.locator("#gongsiInfo a.file_name").nth(idx).evaluate("e => e.click()")
+    d = di.value
+    fail = d.failure()
+    if fail:
+        raise RuntimeError(f"다운로드 실패: {fail}")
+    name = safe_name(d.suggested_filename or fallback_name)
+    folder.mkdir(parents=True, exist_ok=True)
+    target = unique_path(folder, name, taken)
+    d.save_as(str(target))
+    return target
+
+
+def label_size(label):
+    m = re.search(r"\(([\d.,]+\s*[KMG]?B)\)\s*$", label)
+    return m.group(1) if m else ""
+
+
+def label_name(f):
+    t = clean_title(f["title"])
+    if t:
+        return t
+    return re.sub(r"\(([\d.,]+\s*[KMG]?B)\)\s*$", "", f["label"]).strip()
+
+
+# ---------------------------------------------------------------- 학교 1곳 처리
+def process_school(page, info, base_dir: Path, dry_run=False):
+    folder_name = info["folder"]
+    school = info["school"]
+    shl = info["shl"]
+    school_dir = base_dir / safe_name(folder_name) / safe_name(school) if folder_name \
+        else base_dir / safe_name(school)
+    rows = []
+
+    def add(item, term, chasu, fname, size, status, note=""):
+        rows.append({"폴더": folder_name, "학교명": school, "SHL_IDF_CD": shl, "항목": item,
+                     "학기": term, "공시 차수": chasu, "파일명": fname, "크기": size,
+                     "상태": status, "비고": note})
+
+    site_name = open_school(page, shl)
+    if site_name and site_name.replace(" ", "") not in school.replace(" ", ""):
+        log(f"   ※ 사이트 학교명 '{site_name}' / 체크표 '{school}'")
+
+    opened_item = None
+    for item_no, sub, term, chasus in TARGETS:
+        out_dir = school_dir / sub
+        taken = set()
+        if opened_item != item_no:
+            if not open_item(page, item_no):
+                add(item_no, term, "", "", "", ST_NONE, "학교 화면에 공시항목 없음")
+                continue
+            opened_item = item_no
+        opts = list_options(page)
+        values = [o["v"] for o in opts]
+        if chasus is None:
+            wanted = [v for v in values if v.startswith(YEAR)]
+        else:
+            wanted = [YEAR + c for c in chasus]
+
+        for want in wanted:
+            chasu_txt = f"{want[4:]}차"
+            if want not in values:
+                other = [o["t"] for o in opts if o["v"].startswith(YEAR)]
+                has_2025 = any(v.startswith("2025") for v in values)
+                st = ST_ONLY_2025 if (has_2025 and not other) else ST_NONE
+                note = ("2026년 다른 차수: " + ", ".join(other)) if other else \
+                       ("공시년월 목록: " + ", ".join(o["t"] for o in opts) if opts else "공시년월 목록 없음")
+                add(item_no, term, chasu_txt, "", "", st, note)
+                continue
+            select_option(page, want)
+            files = list_files(page)
+            if not files:
+                add(item_no, term, chasu_txt, "", "", ST_NONE, "첨부 없음")
+                continue
+            for f in files:
+                fname = label_name(f)
+                size_disp = label_size(f["label"])
+                if SKIP_SECTION_KEYWORD in f["section"] or SKIP_SECTION_KEYWORD in fname:
+                    add(item_no, term, chasu_txt, fname, size_disp, ST_NAME_ONLY, f["section"])
+                    continue
+                note_extra = ""
+                if term == "1학기" and "2학기" in fname:
+                    note_extra = "파일명에 2학기 표기"
+                elif term == "2학기" and "1학기" in fname:
+                    note_extra = "파일명에 1학기 표기"
+                existing = out_dir / safe_name(fname)
+                if existing.exists() and existing.stat().st_size > 0 and str(existing).lower() not in taken:
+                    taken.add(str(existing).lower())
+                    add(item_no, term, chasu_txt, existing.name, existing.stat().st_size, ST_EXIST, note_extra)
+                    continue
+                if dry_run:
+                    add(item_no, term, chasu_txt, fname, size_disp, "미리보기", note_extra)
+                    continue
+                try:
+                    path = download_file(page, f["idx"], out_dir, taken, fname)
+                    bad, why = year_check(path, path.name)
+                    note = "; ".join(x for x in [why, note_extra] if x)
+                    add(item_no, term, chasu_txt, path.name, path.stat().st_size,
+                        ST_YEAR_MISMATCH if bad else ST_OK, note)
+                    log(f"   [{sub}] {path.name} ({path.stat().st_size:,} B){' ※' + why if bad else ''}")
+                except Exception as ex:
+                    add(item_no, term, chasu_txt, fname, size_disp, ST_FAIL, str(ex)[:200])
+                    log(f"   [{sub}] 실패: {fname} - {ex}")
+        if chasus is None and not wanted:
+            has_2025 = any(v.startswith("2025") for v in values)
+            add(item_no, term, "", "", "", ST_ONLY_2025 if has_2025 else ST_NONE,
+                "공시년월 목록: " + ", ".join(o["t"] for o in opts) if opts else "공시년월 목록 없음")
+    return rows
+
+
+# ---------------------------------------------------------------- main
+def launch(p, headed, channel):
+    kw = {"headless": not headed}
+    if channel and channel != "chromium":
+        try:
+            return p.chromium.launch(channel=channel, **kw)
+        except Exception as ex:
+            log(f"'{channel}' 실행 실패, 내장 chromium으로 바꿉니다: {str(ex).splitlines()[0]}")
+    exe = os.environ.get("PW_CHROMIUM_PATH")
+    if exe:
+        kw["executable_path"] = exe
+    return p.chromium.launch(**kw)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="학교알리미 2026 공시(2-가, 4-가) 첨부 수집")
+    ap.add_argument("xlsx", help="_수집체크표_전국시험수집.xlsx 경로")
+    ap.add_argument("--sheet", default="수집현황", help="탭 이름 (기본: 수집현황)")
+    ap.add_argument("--limit", type=int, default=0, help="앞에서부터 N개 학교만 (시험용)")
+    ap.add_argument("--school", default="", help="학교명(F열) 일부가 들어간 학교만")
+    ap.add_argument("--redo", action="store_true", help="이미 끝난 학교도 다시 처리")
+    ap.add_argument("--dry-run", action="store_true", help="받지 않고 목록만 manifest에 기록")
+    ap.add_argument("--headed", action="store_true", help="브라우저 창을 띄워서 실행")
+    ap.add_argument("--channel", default="chrome", help="chrome(설치된 크롬, 기본) / msedge / chromium")
+    args = ap.parse_args()
+
+    xlsx = Path(args.xlsx).resolve()
+    if not xlsx.exists():
+        sys.exit(f"파일이 없습니다: {xlsx}")
+    base_dir = xlsx.parent
+    schools = read_checklist(xlsx, args.sheet)
+    if args.school:
+        schools = [s for s in schools if args.school in s["school"]]
+    log(f"체크표에서 학교 {len(schools)}곳을 읽었습니다.")
+
+    manifest = Manifest(base_dir / "manifest.csv")
+    progress = Progress(base_dir / "manifest_progress.json")
+
+    todo = [s for s in schools if args.redo or args.dry_run or not progress.is_done(s["shl"])]
+    skipped = len(schools) - len(todo)
+    if args.limit:
+        todo = todo[: args.limit]
+    log(f"이미 끝난 학교 {skipped}곳 건너뜀, 이번에 처리 {len(todo)}곳")
+
+    with sync_playwright() as p:
+        browser = launch(p, args.headed, args.channel)
+        ctx = browser.new_context(accept_downloads=True, locale="ko-KR",
+                                  viewport={"width": 1400, "height": 1000})
+        page = ctx.new_page()
+        page.set_default_timeout(60000)
+        for n, s in enumerate(todo, 1):
+            log(f"[{n}/{len(todo)}] {s['folder']} / {s['school']}  ({s['shl']})")
+            rows = None
+            for attempt in (1, 2):
+                try:
+                    rows = process_school(page, s, base_dir, dry_run=args.dry_run)
+                    break
+                except Exception as ex:
+                    log(f"   오류({attempt}회): {str(ex).splitlines()[0]}")
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
+                    page = ctx.new_page()
+                    page.set_default_timeout(60000)
+                    time.sleep(5)
+            if rows is None:
+                rows = [{"폴더": s["folder"], "학교명": s["school"], "SHL_IDF_CD": s["shl"],
+                         "항목": "", "학기": "", "공시 차수": "", "파일명": "", "크기": "",
+                         "상태": ST_FAIL, "비고": "학교 화면 처리 실패"}]
+            manifest.replace_school(s["shl"], rows)
+            sts = [r["상태"] for r in rows]
+            if not args.dry_run and ST_FAIL not in sts:
+                progress.mark(s["shl"], s["school"])
+            summary = {k: sts.count(k) for k in dict.fromkeys(sts)}
+            log(f"   → {summary}")
+        browser.close()
+    log(f"끝. 기록: {base_dir / 'manifest.csv'}")
+
+
+if __name__ == "__main__":
+    main()
