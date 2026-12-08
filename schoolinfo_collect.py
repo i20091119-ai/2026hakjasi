@@ -139,6 +139,7 @@ def read_checklist(xlsx: Path, sheet_name: str):
             "row": r,
             "folder": str(e or "").strip(),
             "school": str(f).strip(),
+            "fullname": str(ws.cell(r, 4).value or "").strip(),  # D열 학교명
             "shl": shl.strip(),
         })
     return rows
@@ -354,8 +355,9 @@ def process_school(page, info, base_dir: Path, dry_run=False):
                      "상태": status, "비고": note})
 
     site_name = open_school(page, shl)
-    if site_name and site_name.replace(" ", "") not in school.replace(" ", ""):
-        log(f"   ※ 사이트 학교명 '{site_name}' / 체크표 '{school}'")
+    check = info.get("fullname") or school
+    if site_name and site_name.replace(" ", "") != check.replace(" ", ""):
+        log(f"   ※ 사이트 학교명 '{site_name}' / 체크표 '{check}'")
 
     opened_item = None
     for item_no, sub, term, chasus in TARGETS:
