@@ -552,6 +552,8 @@ def main():
     ap.add_argument("--sheet", default="수집현황", help="탭 이름 (기본: 수집현황)")
     ap.add_argument("--limit", type=int, default=0, help="앞에서부터 N개 학교만 (시험용)")
     ap.add_argument("--school", default="", help="학교명(F열) 일부가 들어간 학교만")
+    ap.add_argument("--folder", nargs="*", default=[],
+                    help="E열 폴더가 이 글자로 시작하는 학교만 (예: --folder 01 02 → 서울, 부산)")
     ap.add_argument("--redo", action="store_true", help="이미 끝난 학교도 다시 처리")
     ap.add_argument("--dry-run", action="store_true", help="받지 않고 목록만 manifest에 기록")
     ap.add_argument("--headed", action="store_true", help="브라우저 창을 띄워서 실행")
@@ -568,6 +570,8 @@ def main():
     schools = read_checklist(xlsx, args.sheet)
     if args.school:
         schools = [s for s in schools if args.school in s["school"]]
+    if args.folder:
+        schools = [s for s in schools if any(s["folder"].startswith(f) for f in args.folder)]
     log(f"체크표에서 학교 {len(schools)}곳을 읽었습니다.")
 
     manifest = Manifest(base_dir / "manifest.csv")
