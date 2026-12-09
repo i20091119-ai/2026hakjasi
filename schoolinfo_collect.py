@@ -237,22 +237,38 @@ def hwpx_text(path: Path, limit=6000):
         return None
 
 
+def pdf_text(path: Path, limit=10000, pages=3):
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return None
+    try:
+        r = PdfReader(str(path))
+        t = " ".join((r.pages[i].extract_text() or "") for i in range(min(pages, len(r.pages))))
+        return t[:limit] if t.strip() else None
+    except Exception:
+        return None
+
+
 def year_check(path: Path, filename: str):
-    """2026이 아닌 학년도가 보이면 (불일치 여부, 설명)을 돌려준다."""
+    """본문(없으면 파일명)의 'OOOO학년도'가 모두 2026보다 앞이면 불일치로 본다.
+    2027학년도처럼 뒤 연도(학사일정의 다음 해 표기 등)는 문제로 보지 않는다."""
     ext = path.suffix.lower()
     text = None
     if ext == ".hwp":
-        text = hwp_text(path)
+        text = hwp_text(path, limit=10000)
     elif ext == ".hwpx":
-        text = hwpx_text(path)
+        text = hwpx_text(path, limit=10000)
+    elif ext == ".pdf":
+        text = pdf_text(path)
     if text:
         years = re.findall(r"(20\d\d)\s*학\s*년\s*도", text)
-        if years and YEAR not in years:
-            return True, f"본문 연도 {sorted(set(years))}"
         if years:
+            if max(int(y) for y in years) < int(YEAR):
+                return True, f"본문 연도 {sorted(set(years))}"
             return False, ""
     fy = re.findall(r"(20\d\d)", filename)
-    if fy and YEAR not in fy:
+    if fy and max(int(y) for y in fy) < int(YEAR):
         return True, f"파일명 연도 {sorted(set(fy))}"
     return False, ("" if text else "본문 미확인")
 
@@ -481,6 +497,9 @@ def judge_school(rows):
         notes.append("2025년만있음: " + ", ".join(only2025))
     if none and not J:
         notes.append("공시없음: " + ", ".join(none))
+    swap = [r for r in got_files if "표기" in (r.get("비고") or "")]
+    if swap:
+        notes.append("학기 표기 확인: " + ", ".join(sorted({r["학기"] + " 파일에 " + ("2학기" if r["학기"] == "1학기" else "1학기") + " 표기" for r in swap})))
     zips = [r for r in got_files if r["파일명"].lower().endswith((".zip", ".egg", ".7z", ".alz"))]
     if zips:
         notes.append("압축 묶음 " + ", ".join(f'{r["항목"]}{(" " + r["학기"]) if r["학기"] else ""}' for r in zips))
@@ -493,9 +512,8 @@ def judge_school(rows):
 
 def fill_checklist(xlsx: Path, sheet_name: str, manifest_rows, only_shl=None):
     """수집현황 탭 G~K열을 manifest 기준으로 채운다.
-    - G·H·J: 조건이 맞으면 Y. 직접 넣은 Y는 지우지 않는다.
-    - I: 비어 있을 때만 채운다.
-    - K: 비어 있거나 [자동]으로 시작할 때만 덮어쓴다(직접 쓴 메모 보존).
+    - K가 비어 있거나 [자동]으로 시작하는 행: G~K를 판정 결과로 다시 쓴다.
+    - K를 직접 고친 행: G·H·J는 Y만 더하고, I는 빈칸일 때만 채운다.
     돌려주는 값: 고친 학교 수, 저장 못 하면 -1"""
     by_shl = {}
     for r in manifest_rows:
@@ -515,14 +533,17 @@ def fill_checklist(xlsx: Path, sheet_name: str, manifest_rows, only_shl=None):
         if any(x["상태"] == "미리보기" for x in rows):
             continue
         G, H, I, J, K = judge_school(rows)
-        for col, val in ((7, G), (8, H), (10, J)):
-            if val:
-                ws.cell(r, col).value = val
-        if I and not ws.cell(r, 9).value:
-            ws.cell(r, 9).value = I
         k = ws.cell(r, 11).value
-        if not k or str(k).startswith(AUTO_MARK):
-            ws.cell(r, 11).value = K
+        auto = not k or str(k).startswith(AUTO_MARK)
+        if auto:  # 도구가 관리하는 행: 판정 결과로 다시 씀
+            for col, val in ((7, G), (8, H), (9, I), (10, J), (11, K)):
+                ws.cell(r, col).value = val or None
+        else:  # K를 직접 고친 행: Y만 더하고 지우지 않음
+            for col, val in ((7, G), (8, H), (10, J)):
+                if val:
+                    ws.cell(r, col).value = val
+            if I and not ws.cell(r, 9).value:
+                ws.cell(r, 9).value = I
         changed += 1
     try:
         wb.save(xlsx)
@@ -530,6 +551,34 @@ def fill_checklist(xlsx: Path, sheet_name: str, manifest_rows, only_shl=None):
         log("   ※ 체크표가 엑셀에서 열려 있어 G~K열을 저장하지 못했습니다. 닫으면 다음 학교에서 다시 저장합니다.")
         return -1
     return changed
+
+
+SUBDIR = {("2-가", ""): "2-가", ("4-가", "1학기"): "4-가_1학기", ("4-가", "2학기"): "4-가_2학기"}
+
+
+def recheck(manifest, base_dir: Path):
+    """사이트에 접속하지 않고, 받아 둔 파일로 본문 연도 판정만 다시 한다."""
+    changed = missing = 0
+    for r in manifest.rows:
+        if r["상태"] not in (ST_OK, ST_EXIST, ST_YEAR_MISMATCH) or not r["파일명"]:
+            continue
+        sub = SUBDIR.get((r["항목"], r["학기"]))
+        folder = base_dir / safe_name(r["폴더"]) / safe_name(r["학교명"]) if r["폴더"] \
+            else base_dir / safe_name(r["학교명"])
+        p = folder / sub / r["파일명"]
+        if not p.exists():
+            missing += 1
+            continue
+        bad, why = year_check(p, p.name)
+        extra = [x for x in (r["비고"] or "").split("; ")
+                 if x and not x.startswith(("본문 연도", "파일명 연도", "본문 미확인"))]
+        new_st = ST_YEAR_MISMATCH if bad else (ST_EXIST if r["상태"] == ST_EXIST else ST_OK)
+        new_note = "; ".join([x for x in [why] if x] + extra)
+        if (new_st, new_note) != (r["상태"], r["비고"]):
+            r["상태"], r["비고"] = new_st, new_note
+            changed += 1
+    manifest.save()
+    return changed, missing
 
 
 # ---------------------------------------------------------------- main
@@ -559,6 +608,8 @@ def main():
     ap.add_argument("--headed", action="store_true", help="브라우저 창을 띄워서 실행")
     ap.add_argument("--channel", default="chrome", help="chrome(설치된 크롬, 기본) / msedge / chromium")
     ap.add_argument("--no-fill", action="store_true", help="체크표 G~K열을 채우지 않음")
+    ap.add_argument("--recheck", action="store_true",
+                    help="접속 없이 받아 둔 파일로 본문 연도 판정을 다시 하고 체크표 G~K열을 고침")
     ap.add_argument("--fill-only", action="store_true",
                     help="수집은 하지 않고 manifest.csv 내용으로 체크표 G~K열만 채움")
     args = ap.parse_args()
@@ -577,6 +628,10 @@ def main():
     manifest = Manifest(base_dir / "manifest.csv")
     progress = Progress(base_dir / "manifest_progress.json")
 
+    if args.recheck:
+        ch, miss = recheck(manifest, base_dir)
+        log(f"연도 판정 다시: {ch}행 바뀜" + (f", 파일 없음 {miss}행" if miss else ""))
+        args.fill_only = True
     if args.fill_only:
         n = fill_checklist(xlsx, args.sheet, manifest.rows)
         log(f"체크표 G~K열: 학교 {n}곳 반영" if n >= 0 else "저장 실패: 체크표를 닫고 다시 실행하세요.")
